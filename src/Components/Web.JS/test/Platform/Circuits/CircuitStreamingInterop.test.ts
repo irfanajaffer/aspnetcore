@@ -5,7 +5,9 @@ import { afterEach, beforeEach, expect, jest, test } from '@jest/globals';
 import { HubConnectionBuilder, HubConnectionState } from '@microsoft/signalr';
 import { rejectPendingJSDataStreamAcks, sendJSDataStream } from '../../../src/Platform/Circuits/CircuitStreamingInterop';
 
-beforeEach(() => jest.useFakeTimers());
+beforeEach(() => {
+  jest.useFakeTimers();
+});
 afterEach(() => {
   jest.useRealTimers();
   jest.restoreAllMocks();
