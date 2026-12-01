@@ -1,6 +1,7 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+using System.Collections.Concurrent;
 using System.Net.WebSockets;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Http.Connections;
@@ -10,6 +11,10 @@ namespace TestServer;
 public sealed class DelayedWebSocketServerStartup(IConfiguration configuration)
 {
     private TaskCompletionSource? _incomingMessagesGate;
+    private readonly ConcurrentDictionary<string, byte> _longPollingConnectionIds = new();
+    private HashSet<string>? _gatedLongPollingConnectionIds;
+    private TaskCompletionSource _longPollingGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _heldLongPollingRequests;
 
     public void ConfigureServices(IServiceCollection services)
     {
@@ -19,7 +24,11 @@ public sealed class DelayedWebSocketServerStartup(IConfiguration configuration)
 
     public void Configure(IApplicationBuilder app)
     {
-        app.ApplicationServices.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping.Register(ResumeIncomingMessages);
+        app.ApplicationServices.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping.Register(() =>
+        {
+            ResumeIncomingMessages();
+            ResumeLongPollingRequests();
+        });
         app.Map("/subdir", app =>
         {
             app.UseStaticFiles();
@@ -40,6 +49,52 @@ public sealed class DelayedWebSocketServerStartup(IConfiguration configuration)
                 endpoints.MapFallbackToPage("/_ServerHost");
             });
         });
+
+        app.Map("/longpolling", app =>
+        {
+            app.UseStaticFiles();
+            app.UseRouting();
+            app.Use(async (context, next) =>
+            {
+                var id = context.Request.Query["id"].ToString();
+                if (id.Length > 0 && context.Request.Path.StartsWithSegments("/_blazor"))
+                {
+                    _longPollingConnectionIds.TryAdd(id, 0);
+                    var gated = Volatile.Read(ref _gatedLongPollingConnectionIds);
+                    if (gated is not null
+                        && gated.Contains(id)
+                        && (HttpMethods.IsPost(context.Request.Method) || HttpMethods.IsDelete(context.Request.Method)))
+                    {
+                        // Hold the send and cleanup requests of connections that existed when the gate was closed.
+                        // Connections created afterwards (the replacement connection) are not held.
+                        Interlocked.Increment(ref _heldLongPollingRequests);
+                        await _longPollingGate.Task.WaitAsync(context.RequestAborted);
+                    }
+                }
+
+                await next(context);
+            });
+            app.UseEndpoints(endpoints =>
+            {
+                endpoints.MapBlazorHub(options => options.Transports = HttpTransportType.LongPolling);
+                endpoints.MapFallbackToPage("/_ServerHost");
+            });
+        });
+    }
+
+    public int HeldLongPollingRequests => Volatile.Read(ref _heldLongPollingRequests);
+
+    public void PauseLongPollingRequests()
+    {
+        _longPollingGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Volatile.Write(ref _heldLongPollingRequests, 0);
+        Volatile.Write(ref _gatedLongPollingConnectionIds, new HashSet<string>(_longPollingConnectionIds.Keys));
+    }
+
+    public void ResumeLongPollingRequests()
+    {
+        Volatile.Write(ref _gatedLongPollingConnectionIds, null);
+        _longPollingGate.TrySetResult();
     }
 
     public void PauseIncomingMessages()

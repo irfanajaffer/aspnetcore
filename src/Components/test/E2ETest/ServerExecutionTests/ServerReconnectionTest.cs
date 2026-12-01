@@ -100,6 +100,47 @@ public class ServerReconnectionTest : ServerTestBase<BasicTestAppServerSiteFixtu
     }
 
     [Fact]
+    public void LongPollingRecoversWhileRetiredSendAndCleanupRequestsAreHeld()
+    {
+        var startup = _serverFixture.Host.Services.GetRequiredService<DelayedWebSocketServerStartup>();
+        var reconnectModal = By.Id("components-reconnect-modal");
+
+        Navigate("/longpolling");
+        Browser.MountTestComponent<ReconnectionComponent>();
+        Browser.Exists(By.Id("increment")).Click();
+        Browser.Equal("1", () => Browser.Exists(By.Id("count")).Text);
+
+        try
+        {
+            startup.PauseLongPollingRequests();
+            Browser.Exists(By.Id("increment")).Click();
+
+            Browser.True(
+                () => Browser.FindElements(reconnectModal).Any(element =>
+                    element.GetShadowRoot().FindElement(By.CssSelector(".components-reconnect-overlay")).Displayed),
+                TimeSpan.FromSeconds(3),
+                "The reconnect UI should appear before the held Long Polling requests complete.");
+            Browser.True(() => startup.HeldLongPollingRequests > 0);
+
+            // The replacement connection works while the retired requests are still held.
+            Browser.Equal("none", () => Browser.Exists(reconnectModal).GetCssValue("display"));
+            var reconnectedCount = int.Parse(Browser.Exists(By.Id("count")).Text, CultureInfo.InvariantCulture);
+            Browser.Exists(By.Id("increment")).Click();
+            Browser.Equal((reconnectedCount + 1).ToString(CultureInfo.InvariantCulture), () => Browser.Exists(By.Id("count")).Text);
+        }
+        finally
+        {
+            startup.ResumeLongPollingRequests();
+        }
+
+        // Releasing the retired requests does not disturb the replacement connection.
+        var countAfterRelease = int.Parse(Browser.Exists(By.Id("count")).Text, CultureInfo.InvariantCulture);
+        Browser.Exists(By.Id("increment")).Click();
+        Browser.Equal((countAfterRelease + 1).ToString(CultureInfo.InvariantCulture), () => Browser.Exists(By.Id("count")).Text);
+        Assert.DoesNotContain(Browser.FindElements(reconnectModal), element => element.GetCssValue("display") is not "none");
+    }
+
+    [Fact]
     public void RendersContinueAfterReconnect()
     {
         var selector = By.Id("ticker");
