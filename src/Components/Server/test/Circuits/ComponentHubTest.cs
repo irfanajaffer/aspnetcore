@@ -818,6 +818,76 @@ public class ComponentHubTest
         Assert.Equal(new[] { "first interaction", "replacement interaction" }, executionOrder);
     }
 
+    [Fact]
+    public async Task EnqueueInboundCall_RejectsWorkBeyondPendingCallLimit()
+    {
+        var circuitHost = TestCircuitHost.Create(clientProxy: new CircuitClientProxy(Mock.Of<ISingleClientProxy>(), "123"));
+        await circuitHost.InitializeAsync(
+            new ProtectedPrerenderComponentApplicationStore(Mock.Of<IDataProtectionProvider>()), default, CancellationToken.None);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        for (var i = 0; i < CircuitHost.MaxPendingInboundCalls; i++)
+        {
+            Assert.True(circuitHost.EnqueueInboundCall("123", () => gate.Task));
+        }
+
+        Assert.False(circuitHost.EnqueueInboundCall("123", () => Task.CompletedTask));
+        gate.SetResult();
+    }
+
+    [Fact]
+    public async Task EnqueueInboundCall_RejectsWorkBeyondPendingByteLimit()
+    {
+        var circuitHost = TestCircuitHost.Create(clientProxy: new CircuitClientProxy(Mock.Of<ISingleClientProxy>(), "123"));
+        await circuitHost.InitializeAsync(
+            new ProtectedPrerenderComponentApplicationStore(Mock.Of<IDataProtectionProvider>()), default, CancellationToken.None);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        Assert.True(circuitHost.EnqueueInboundCall("123", () => gate.Task, CircuitHost.MaxPendingInboundBytes));
+        Assert.False(circuitHost.EnqueueInboundCall("123", () => Task.CompletedTask, pendingBytes: 1));
+        gate.SetResult();
+    }
+
+    [Fact]
+    public async Task EnqueueInboundCall_SurvivesReconnectOnlyWhenRequested()
+    {
+        var client = new CircuitClientProxy(Mock.Of<ISingleClientProxy>(), "123");
+        var circuitHost = TestCircuitHost.Create(clientProxy: client);
+        await circuitHost.InitializeAsync(
+            new ProtectedPrerenderComponentApplicationStore(Mock.Of<IDataProtectionProvider>()), default, CancellationToken.None);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var executed = new List<string>();
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        circuitHost.EnqueueInboundCall("123", () => gate.Task);
+        circuitHost.EnqueueInboundCall("123", () => { executed.Add("dropped"); return Task.CompletedTask; });
+        circuitHost.EnqueueInboundCall("123", () => { executed.Add("root batch"); return Task.CompletedTask; }, survivesReconnect: true);
+        client.Transfer(Mock.Of<ISingleClientProxy>(), "replacement");
+        gate.SetResult();
+        circuitHost.EnqueueInboundCall("replacement", () => { done.SetResult(); return Task.CompletedTask; });
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(new[] { "root batch" }, executed);
+    }
+
+    [Fact]
+    public async Task EnqueueInboundCall_ReportsSkippedWorkWhenClientDisconnects()
+    {
+        var client = new CircuitClientProxy(Mock.Of<ISingleClientProxy>(), "123");
+        var circuitHost = TestCircuitHost.Create(clientProxy: client);
+        await circuitHost.InitializeAsync(
+            new ProtectedPrerenderComponentApplicationStore(Mock.Of<IDataProtectionProvider>()), default, CancellationToken.None);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var skipped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        circuitHost.EnqueueInboundCall("123", () => gate.Task);
+        circuitHost.EnqueueInboundCall("123", () => Task.CompletedTask, skipped: () => skipped.SetResult());
+        client.SetDisconnected();
+        gate.SetResult();
+
+        await skipped.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
     private sealed class NotifyInboundActivityHandler(Action onInboundActivity) : CircuitHandler
     {
         private bool _armed;
